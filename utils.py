@@ -204,12 +204,27 @@ def summarize(writer, global_step, scalars={}, histograms={}, images={}, audios=
         writer.add_audio(k, v, global_step, audio_sampling_rate)
 
 
-def latest_checkpoint_path(dir_path, regex="G_*.pth"):
+def extract_digits(f):
+    digits = "".join(filter(str.isdigit, f))
+    return int(digits) if digits else -1
+
+
+def latest_checkpoint_path(dir_path, regex="G_[0-9]*.pth"):
     f_list = glob.glob(os.path.join(dir_path, regex))
-    f_list.sort(key=lambda f: int("".join(filter(str.isdigit, f))))
+    f_list.sort(key=lambda f: extract_digits(f))
     x = f_list[-1]
-    print(x)
+    print(f"latest_checkpoint_path:{x}")
     return x
+
+
+def oldest_checkpoint_path(dir_path, regex="G_[0-9]*.pth", preserved=4):
+    f_list = glob.glob(os.path.join(dir_path, regex))
+    f_list.sort(key=lambda f: extract_digits(f))
+    if len(f_list) > preserved:
+        x = f_list[0]
+        print(f"oldest_checkpoint_path:{x}")
+        return x
+    return ""
 
 
 def plot_spectrogram_to_numpy(spectrogram):
@@ -278,6 +293,84 @@ def load_filepaths_and_text(filename, split="|"):
     return filepaths_and_text
 
 
+def str2bool(v):
+    if isinstance(v, bool):
+        return v
+    if v.lower() in ('yes', 'true', 't', 'y', '1'):
+        return True
+    elif v.lower() in ('no', 'false', 'f', 'n', '0'):
+        return False
+    else:
+        raise argparse.ArgumentTypeError('Boolean value expected.')
+
+
+def ensure_training_config_defaults(config):
+    train = config.setdefault("train", {})
+
+    train.setdefault("weight_decay", 0.01)
+    train.setdefault("optimizer", "adamw")
+    train.setdefault("optimizer_g", train["optimizer"])
+    train.setdefault("optimizer_d", train["optimizer"])
+    train.setdefault("scheduler", "auto")
+    train.setdefault("scheduler_g", train["scheduler"])
+    train.setdefault("scheduler_d", train["scheduler"])
+    train.setdefault("auto_scale_lr", True)
+    train.setdefault("lr_scale_strategy", "auto")
+    train.setdefault("reference_effective_batch_size", train.get("batch_size", 1))
+    train.setdefault("prodigy_lr", 1.0)
+
+    prodigy = train.setdefault("prodigy", {})
+    prodigy.setdefault("d_coef", 1.0)
+    prodigy.setdefault("slice_p", 11)
+    prodigy.setdefault("decouple", True)
+    prodigy.setdefault("use_bias_correction", True)
+    prodigy.setdefault("safeguard_warmup", False)
+    prodigy.setdefault("weight_decay", train["weight_decay"])
+    return config
+
+
+def apply_cli_overrides(config, args):
+    train = config.setdefault("train", {})
+
+    if args.batch_size is not None:
+        train["batch_size"] = args.batch_size
+    if args.learning_rate is not None:
+        train["learning_rate"] = args.learning_rate
+    if args.weight_decay is not None:
+        train["weight_decay"] = args.weight_decay
+        train.setdefault("prodigy", {})
+        train["prodigy"]["weight_decay"] = args.weight_decay
+    if args.optimizer is not None:
+        train["optimizer"] = args.optimizer
+        train["optimizer_g"] = args.optimizer
+        train["optimizer_d"] = args.optimizer
+    if args.optimizer_g is not None:
+        train["optimizer_g"] = args.optimizer_g
+    if args.optimizer_d is not None:
+        train["optimizer_d"] = args.optimizer_d
+    if args.scheduler is not None:
+        train["scheduler"] = args.scheduler
+        train["scheduler_g"] = args.scheduler
+        train["scheduler_d"] = args.scheduler
+    if args.scheduler_g is not None:
+        train["scheduler_g"] = args.scheduler_g
+    if args.scheduler_d is not None:
+        train["scheduler_d"] = args.scheduler_d
+    if args.auto_scale_lr is not None:
+        train["auto_scale_lr"] = args.auto_scale_lr
+    if args.lr_scale_strategy is not None:
+        train["lr_scale_strategy"] = args.lr_scale_strategy
+    if args.reference_effective_batch_size is not None:
+        train["reference_effective_batch_size"] = args.reference_effective_batch_size
+    if args.prodigy_d_coef is not None:
+        train.setdefault("prodigy", {})
+        train["prodigy"]["d_coef"] = args.prodigy_d_coef
+    if args.prodigy_slice_p is not None:
+        train.setdefault("prodigy", {})
+        train["prodigy"]["slice_p"] = args.prodigy_slice_p
+    return config
+
+
 def get_hparams(init=True):
     parser = argparse.ArgumentParser()
     parser.add_argument('-c', '--config', type=str, default="./configs/modified_finetune_speaker.json",
@@ -286,7 +379,40 @@ def get_hparams(init=True):
                         help='Model name')
     parser.add_argument('-n', '--max_epochs', type=int, default=50,
                         help='finetune epochs')
-    parser.add_argument('--drop_speaker_embed', type=bool, default=False, help='whether to drop existing characters')
+    parser.add_argument('--batch_size', type=int, default=None,
+                        help='Per-GPU batch size override')
+    parser.add_argument('--learning_rate', type=float, default=None,
+                        help='Base learning rate override')
+    parser.add_argument('--weight_decay', type=float, default=None,
+                        help='Weight decay override')
+    parser.add_argument('--optimizer', type=str, default=None,
+                        help='Optimizer for both generator and discriminator')
+    parser.add_argument('--optimizer_g', type=str, default=None,
+                        help='Optimizer override for the generator')
+    parser.add_argument('--optimizer_d', type=str, default=None,
+                        help='Optimizer override for the discriminator')
+    parser.add_argument('--scheduler', type=str, default=None,
+                        help='Scheduler for both generator and discriminator')
+    parser.add_argument('--scheduler_g', type=str, default=None,
+                        help='Scheduler override for the generator')
+    parser.add_argument('--scheduler_d', type=str, default=None,
+                        help='Scheduler override for the discriminator')
+    parser.add_argument('--auto_scale_lr', type=str2bool, default=None,
+                        help='Scale learning rate based on effective batch size')
+    parser.add_argument('--lr_scale_strategy', type=str, default=None,
+                        help='How to scale learning rate when batch size changes')
+    parser.add_argument('--reference_effective_batch_size', type=int, default=None,
+                        help='Effective batch size that the configured learning rate targets')
+    parser.add_argument('--prodigy_d_coef', type=float, default=None,
+                        help='Prodigy d coefficient override')
+    parser.add_argument('--prodigy_slice_p', type=int, default=None,
+                        help='Prodigy slice_p override')
+    parser.add_argument('--cont', type=str2bool, default=False, help='whether to continue training on the latest checkpoint')
+    parser.add_argument('--drop_speaker_embed', type=str2bool, default=False, help='whether to drop existing characters')
+    parser.add_argument('--train_with_pretrained_model', type=str2bool, default=True,
+                        help='whether to train with pretrained model')
+    parser.add_argument('--preserved', type=int, default=4,
+                        help='Number of preserved models')
 
     args = parser.parse_args()
     model_dir = os.path.join("./", args.model)
@@ -297,19 +423,29 @@ def get_hparams(init=True):
     config_path = args.config
     config_save_path = os.path.join(model_dir, "config.json")
     if init:
-        with open(config_path, "r") as f:
+        source_config_path = config_save_path if args.cont and os.path.exists(config_save_path) else config_path
+        with open(source_config_path, "r", encoding="utf-8") as f:
             data = f.read()
-        with open(config_save_path, "w") as f:
-            f.write(data)
     else:
-        with open(config_save_path, "r") as f:
+        with open(config_save_path, "r", encoding="utf-8") as f:
             data = f.read()
     config = json.loads(data)
+    config = ensure_training_config_defaults(config)
+    if init:
+        config = apply_cli_overrides(config, args)
+        data = json.dumps(config, indent=2, ensure_ascii=False)
+        with open(config_save_path, "w", encoding="utf-8") as f:
+            f.write(data)
 
     hparams = HParams(**config)
     hparams.model_dir = model_dir
     hparams.max_epochs = args.max_epochs
+    hparams.cont = args.cont
     hparams.drop_speaker_embed = args.drop_speaker_embed
+    hparams.train_with_pretrained_model = args.train_with_pretrained_model
+    hparams.preserved = args.preserved
+    hparams.learning_rate_overridden = args.learning_rate is not None
+    hparams.batch_size_overridden = args.batch_size is not None
     return hparams
 
 
@@ -317,7 +453,7 @@ def get_hparams_from_dir(model_dir):
     config_save_path = os.path.join(model_dir, "config.json")
     with open(config_save_path, "r") as f:
         data = f.read()
-    config = json.loads(data)
+    config = ensure_training_config_defaults(json.loads(data))
 
     hparams = HParams(**config)
     hparams.model_dir = model_dir
@@ -327,7 +463,7 @@ def get_hparams_from_dir(model_dir):
 def get_hparams_from_file(config_path):
     with open(config_path, "r", encoding="utf-8") as f:
         data = f.read()
-    config = json.loads(data)
+    config = ensure_training_config_defaults(json.loads(data))
 
     hparams = HParams(**config)
     return hparams
@@ -361,7 +497,7 @@ def get_logger(model_dir, filename="train.log"):
     formatter = logging.Formatter("%(asctime)s\t%(name)s\t%(levelname)s\t%(message)s")
     if not os.path.exists(model_dir):
         os.makedirs(model_dir)
-    h = logging.FileHandler(os.path.join(model_dir, filename))
+    h = logging.FileHandler(os.path.join(model_dir, filename),encoding="utf-8")
     h.setLevel(logging.DEBUG)
     h.setFormatter(formatter)
     logger.addHandler(h)

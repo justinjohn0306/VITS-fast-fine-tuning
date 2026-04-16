@@ -43,6 +43,116 @@ torch.backends.cudnn.benchmark = True
 global_step = 0
 
 
+def _normalize_choice(name, default):
+  value = default if name is None else name
+  return str(value).strip().lower()
+
+
+def _get_train_value(hps, key, default=None):
+  return getattr(hps.train, key, default)
+
+
+def _resolve_optimizer_name(hps, role):
+  return _normalize_choice(
+      _get_train_value(hps, f"optimizer_{role}", _get_train_value(hps, "optimizer", "adamw")),
+      "adamw")
+
+
+def _resolve_scheduler_name(hps, role, optimizer_name):
+  scheduler_name = _normalize_choice(
+      _get_train_value(hps, f"scheduler_{role}", _get_train_value(hps, "scheduler", "auto")),
+      "auto")
+  if scheduler_name == "auto":
+    return "none" if optimizer_name == "prodigy" else "exponential"
+  return scheduler_name
+
+
+def _resolve_scale_strategy(hps, optimizer_name):
+  strategy = _normalize_choice(_get_train_value(hps, "lr_scale_strategy", "auto"), "auto")
+  if strategy == "auto":
+    return "none" if optimizer_name == "prodigy" else "sqrt"
+  return strategy
+
+
+def _resolve_base_learning_rate(hps, optimizer_name):
+  if optimizer_name == "prodigy" and not getattr(hps, "learning_rate_overridden", False):
+    return float(_get_train_value(hps, "prodigy_lr", 1.0))
+  return float(_get_train_value(hps, "learning_rate", 2e-4))
+
+
+def _compute_lr_scale_factor(hps, n_gpus, optimizer_name):
+  if not _get_train_value(hps, "auto_scale_lr", True):
+    return 1.0
+
+  reference_effective_batch_size = float(_get_train_value(hps, "reference_effective_batch_size", hps.train.batch_size))
+  effective_batch_size = float(max(1, n_gpus) * hps.train.batch_size)
+  if reference_effective_batch_size <= 0 or effective_batch_size <= 0:
+    return 1.0
+
+  strategy = _resolve_scale_strategy(hps, optimizer_name)
+  if strategy == "none":
+    return 1.0
+  ratio = effective_batch_size / reference_effective_batch_size
+  if strategy == "linear":
+    return ratio
+  if strategy == "sqrt":
+    return math.sqrt(ratio)
+  raise ValueError(f"Unsupported lr_scale_strategy: {strategy}")
+
+
+def _create_optimizer(module, optimizer_name, hps, learning_rate):
+  betas = tuple(hps.train.betas)
+  eps = hps.train.eps
+  weight_decay = float(_get_train_value(hps, "weight_decay", 0.01))
+
+  if optimizer_name == "adamw":
+    return torch.optim.AdamW(
+        module.parameters(),
+        learning_rate,
+        betas=betas,
+        eps=eps,
+        weight_decay=weight_decay)
+  if optimizer_name == "adam":
+    return torch.optim.Adam(
+        module.parameters(),
+        learning_rate,
+        betas=betas,
+        eps=eps,
+        weight_decay=weight_decay)
+  if optimizer_name == "prodigy":
+    try:
+      from prodigyopt import Prodigy
+    except ImportError as exc:
+      raise ImportError(
+          "Prodigy optimizer requested, but prodigyopt is not installed. "
+          "Install it with `pip install prodigyopt` in the training environment.") from exc
+
+    prodigy_cfg = _get_train_value(hps, "prodigy", None)
+    prodigy_weight_decay = weight_decay if prodigy_cfg is None else float(getattr(prodigy_cfg, "weight_decay", weight_decay))
+    return Prodigy(
+        module.parameters(),
+        lr=learning_rate,
+        betas=betas,
+        eps=eps,
+        weight_decay=prodigy_weight_decay,
+        decouple=True if prodigy_cfg is None else bool(getattr(prodigy_cfg, "decouple", True)),
+        d_coef=1.0 if prodigy_cfg is None else float(getattr(prodigy_cfg, "d_coef", 1.0)),
+        slice_p=11 if prodigy_cfg is None else int(getattr(prodigy_cfg, "slice_p", 11)),
+        use_bias_correction=True if prodigy_cfg is None else bool(getattr(prodigy_cfg, "use_bias_correction", True)),
+        safeguard_warmup=False if prodigy_cfg is None else bool(getattr(prodigy_cfg, "safeguard_warmup", False)))
+  raise ValueError(f"Unsupported optimizer: {optimizer_name}")
+
+
+def _create_scheduler(optimizer, scheduler_name, hps):
+  if scheduler_name == "none":
+    return None
+  if scheduler_name == "exponential":
+    return torch.optim.lr_scheduler.ExponentialLR(optimizer, gamma=hps.train.lr_decay)
+  if scheduler_name == "cosine":
+    return torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, hps.max_epochs))
+  raise ValueError(f"Unsupported scheduler: {scheduler_name}")
+
+
 def main():
   """Assume Single Node Multi GPUs Training Only"""
   assert torch.cuda.is_available(), "CPU training is not allowed."
@@ -98,10 +208,30 @@ def run(rank, n_gpus, hps):
   net_d = MultiPeriodDiscriminator(hps.model.use_spectral_norm).cuda(rank)
 
   # load existing model
-  _, _, _, _ = utils.load_checkpoint("./pretrained_models/G_0.pth", net_g, None, drop_speaker_emb=hps.drop_speaker_embed)
-  _, _, _, _ = utils.load_checkpoint("./pretrained_models/D_0.pth", net_d, None)
-  epoch_str = 1
-  global_step = 0
+  if hps.cont:
+      try:
+          _, _, _, epoch_str = utils.load_checkpoint(utils.latest_checkpoint_path(hps.model_dir, "G_latest.pth"), net_g, None)
+          _, _, _, epoch_str = utils.load_checkpoint(utils.latest_checkpoint_path(hps.model_dir, "D_latest.pth"), net_d, None)
+          global_step = (epoch_str - 1) * len(train_loader)
+      except:
+          print("Failed to find latest checkpoint, loading G_0.pth...")
+          if hps.train_with_pretrained_model:
+              print("Train with pretrained model...")
+              _, _, _, epoch_str = utils.load_checkpoint("./pretrained_models/G_0.pth", net_g, None)
+              _, _, _, epoch_str = utils.load_checkpoint("./pretrained_models/D_0.pth", net_d, None)
+          else:
+              print("Train without pretrained model...")
+          epoch_str = 1
+          global_step = 0
+  else:
+      if hps.train_with_pretrained_model:
+          print("Train with pretrained model...")
+          _, _, _, epoch_str = utils.load_checkpoint("./pretrained_models/G_0.pth", net_g, None)
+          _, _, _, epoch_str = utils.load_checkpoint("./pretrained_models/D_0.pth", net_d, None)
+      else:
+          print("Train without pretrained model...")
+      epoch_str = 1
+      global_step = 0
   # freeze all other layers except speaker embedding
   for p in net_g.parameters():
       p.requires_grad = True
@@ -110,22 +240,34 @@ def run(rank, n_gpus, hps):
   # for p in net_d.parameters():
   #     p.requires_grad = False
   # net_g.emb_g.weight.requires_grad = True
-  optim_g = torch.optim.AdamW(
-      net_g.parameters(),
-      hps.train.learning_rate,
-      betas=hps.train.betas,
-      eps=hps.train.eps)
-  optim_d = torch.optim.AdamW(
-      net_d.parameters(),
-      hps.train.learning_rate,
-      betas=hps.train.betas,
-      eps=hps.train.eps)
+  optimizer_name_g = _resolve_optimizer_name(hps, "g")
+  optimizer_name_d = _resolve_optimizer_name(hps, "d")
+  lr_scale_factor_g = _compute_lr_scale_factor(hps, n_gpus, optimizer_name_g)
+  lr_scale_factor_d = _compute_lr_scale_factor(hps, n_gpus, optimizer_name_d)
+  learning_rate_g = _resolve_base_learning_rate(hps, optimizer_name_g) * lr_scale_factor_g
+  learning_rate_d = _resolve_base_learning_rate(hps, optimizer_name_d) * lr_scale_factor_d
+
+  optim_g = _create_optimizer(net_g, optimizer_name_g, hps, learning_rate_g)
+  optim_d = _create_optimizer(net_d, optimizer_name_d, hps, learning_rate_d)
   # optim_d = None
   net_g = DDP(net_g, device_ids=[rank])
   net_d = DDP(net_d, device_ids=[rank])
 
-  scheduler_g = torch.optim.lr_scheduler.ExponentialLR(optim_g, gamma=hps.train.lr_decay)
-  scheduler_d = torch.optim.lr_scheduler.ExponentialLR(optim_d, gamma=hps.train.lr_decay)
+  scheduler_name_g = _resolve_scheduler_name(hps, "g", optimizer_name_g)
+  scheduler_name_d = _resolve_scheduler_name(hps, "d", optimizer_name_d)
+  scheduler_g = _create_scheduler(optim_g, scheduler_name_g, hps)
+  scheduler_d = _create_scheduler(optim_d, scheduler_name_d, hps)
+
+  if rank == 0:
+    effective_batch_size = hps.train.batch_size * max(1, n_gpus)
+    logger.info(
+        "Generator optimizer=%s lr=%.6g scale=%.4f scheduler=%s | "
+        "Discriminator optimizer=%s lr=%.6g scale=%.4f scheduler=%s | "
+        "per_gpu_batch=%s effective_batch=%s reference_effective_batch=%s",
+        optimizer_name_g, learning_rate_g, lr_scale_factor_g, scheduler_name_g,
+        optimizer_name_d, learning_rate_d, lr_scale_factor_d, scheduler_name_d,
+        hps.train.batch_size, effective_batch_size,
+        _get_train_value(hps, "reference_effective_batch_size", hps.train.batch_size))
 
   scaler = GradScaler(enabled=hps.train.fp16_run)
 
@@ -134,8 +276,10 @@ def run(rank, n_gpus, hps):
       train_and_evaluate(rank, epoch, hps, [net_g, net_d], [optim_g, optim_d], [scheduler_g, scheduler_d], scaler, [train_loader, eval_loader], logger, [writer, writer_eval])
     else:
       train_and_evaluate(rank, epoch, hps, [net_g, net_d], [optim_g, optim_d], [scheduler_g, scheduler_d], scaler, [train_loader, None], None, None)
-    scheduler_g.step()
-    scheduler_d.step()
+    if scheduler_g is not None:
+      scheduler_g.step()
+    if scheduler_d is not None:
+      scheduler_d.step()
 
 
 def train_and_evaluate(rank, epoch, hps, nets, optims, schedulers, scaler, loaders, logger, writers):
@@ -220,7 +364,15 @@ def train_and_evaluate(rank, epoch, hps, nets, optims, schedulers, scaler, loade
           100. * batch_idx / len(train_loader)))
         logger.info([x.item() for x in losses] + [global_step, lr])
 
-        scalar_dict = {"loss/g/total": loss_gen_all, "loss/d/total": loss_disc_all, "learning_rate": lr, "grad_norm_g": grad_norm_g}
+        scalar_dict = {
+            "loss/g/total": loss_gen_all,
+            "loss/d/total": loss_disc_all,
+            "learning_rate": lr,
+            "learning_rate/g": optim_g.param_groups[0]['lr'],
+            "learning_rate/d": optim_d.param_groups[0]['lr'],
+            "grad_norm_g": grad_norm_g,
+            "train/effective_batch_size": hps.train.batch_size * dist.get_world_size()
+        }
         scalar_dict.update({"loss/g/fm": loss_fm, "loss/g/mel": loss_mel, "loss/g/dur": loss_dur, "loss/g/kl": loss_kl})
 
         scalar_dict.update({"loss/g/{}".format(i): v for i, v in enumerate(losses_gen)})
@@ -240,16 +392,47 @@ def train_and_evaluate(rank, epoch, hps, nets, optims, schedulers, scaler, loade
 
       if global_step % hps.train.eval_interval == 0:
         evaluate(hps, net_g, eval_loader, writer_eval)
-        utils.save_checkpoint(net_g, None, hps.train.learning_rate, epoch, os.path.join(hps.model_dir, "G_{}.pth".format(global_step)))
-        utils.save_checkpoint(net_g, None, hps.train.learning_rate, epoch,
-                              os.path.join(hps.model_dir, "G_latest.pth".format(global_step)))
-        # utils.save_checkpoint(net_d, optim_d, hps.train.learning_rate, epoch, os.path.join(hps.model_dir, "D_{}.pth".format(global_step)))
-        old_g=os.path.join(hps.model_dir, "G_{}.pth".format(global_step-4000))
-        # old_d=os.path.join(hps.model_dir, "D_{}.pth".format(global_step-400))
-        if os.path.exists(old_g):
-          os.remove(old_g)
-        # if os.path.exists(old_d):
-        #   os.remove(old_d)
+        
+        utils.save_checkpoint(net_g, None, optim_g.param_groups[0]['lr'], epoch,
+                              os.path.join(hps.model_dir, "G_latest.pth"))
+        
+        utils.save_checkpoint(net_d, None, optim_d.param_groups[0]['lr'], epoch,
+                              os.path.join(hps.model_dir, "D_latest.pth"))
+        # save to google drive
+        if os.path.exists("/content/drive/MyDrive/"):
+            utils.save_checkpoint(net_g, None, optim_g.param_groups[0]['lr'], epoch,
+                                  os.path.join("/content/drive/MyDrive/", "G_latest.pth"))
+
+            utils.save_checkpoint(net_d, None, optim_d.param_groups[0]['lr'], epoch,
+                                  os.path.join("/content/drive/MyDrive/", "D_latest.pth"))
+        if hps.preserved > 0:
+          utils.save_checkpoint(net_g, None, optim_g.param_groups[0]['lr'], epoch,
+                                  os.path.join(hps.model_dir, "G_{}.pth".format(global_step)))
+          utils.save_checkpoint(net_d, None, optim_d.param_groups[0]['lr'], epoch,
+                                  os.path.join(hps.model_dir, "D_{}.pth".format(global_step)))
+          old_g = utils.oldest_checkpoint_path(hps.model_dir, "G_[0-9]*.pth",
+                                               preserved=hps.preserved)  # Preserve 4 (default) historical checkpoints.
+          old_d = utils.oldest_checkpoint_path(hps.model_dir, "D_[0-9]*.pth", preserved=hps.preserved)
+          if os.path.exists(old_g):
+            print(f"remove {old_g}")
+            os.remove(old_g)
+          if os.path.exists(old_d):
+            print(f"remove {old_d}")
+            os.remove(old_d)
+          if os.path.exists("/content/drive/MyDrive/"):
+              utils.save_checkpoint(net_g, None, optim_g.param_groups[0]['lr'], epoch,
+                                    os.path.join("/content/drive/MyDrive/", "G_{}.pth".format(global_step)))
+              utils.save_checkpoint(net_d, None, optim_d.param_groups[0]['lr'], epoch,
+                                    os.path.join("/content/drive/MyDrive/", "D_{}.pth".format(global_step)))
+              old_g = utils.oldest_checkpoint_path("/content/drive/MyDrive/", "G_[0-9]*.pth",
+                                                   preserved=hps.preserved)  # Preserve 4 (default) historical checkpoints.
+              old_d = utils.oldest_checkpoint_path("/content/drive/MyDrive/", "D_[0-9]*.pth", preserved=hps.preserved)
+              if os.path.exists(old_g):
+                  print(f"remove {old_g}")
+                  os.remove(old_g)
+              if os.path.exists(old_d):
+                  print(f"remove {old_d}")
+                  os.remove(old_d)
     global_step += 1
     if epoch > hps.max_epochs:
         print("Maximum epoch reached, closing training...")
